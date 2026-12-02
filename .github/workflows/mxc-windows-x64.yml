@@ -1,0 +1,90 @@
+name: MXC v1.1.0 Windows x64 unrouted build
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mxc-v1-1-0-windows-x64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      package_sha256: ${{ steps.compile.outputs.package_sha256 }}
+    steps:
+      - name: Check out the reviewed workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+      - name: Verify the publication file list
+        shell: pwsh
+        run: |
+          $tracked = @(git ls-tree -r --name-only HEAD)
+          if ($LASTEXITCODE -ne 0 -or ($tracked -join '|') -cne '.github/workflows/mxc-windows-x64.yml|scripts/Build-Mxc.ps1') {
+            throw 'Unexpected files in the workflow repository commit.'
+          }
+      - name: Check out Microsoft MXC v1.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: microsoft/mxc
+          ref: c66201839d63cae2239db5e92f1f1d6076cf5181
+          path: upstream
+          persist-credentials: false
+          fetch-depth: 1
+          submodules: false
+          lfs: false
+      - name: Verify pins and build the two release packages
+        id: compile
+        shell: pwsh
+        run: ./scripts/Build-Mxc.ps1
+      - name: Upload the exact package for attestation and download
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mxc-v1.1.0-windows-x64-unrouted
+          path: ${{ runner.temp }}/mxc-v1.1.0-windows-x64-unrouted.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  attest:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download only the package from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/mxc-attest
+      - name: Compare downloaded bytes to the build output
+        shell: pwsh
+        env:
+          MXC_BUILD_PACKAGE_SHA256: ${{ needs.build.outputs.package_sha256 }}
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'mxc-attest/mxc-v1.1.0-windows-x64-unrouted.zip'
+          if ($env:MXC_BUILD_PACKAGE_SHA256 -cnotmatch '^[0-9A-F]{64}$' -or
+              (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -cne $env:MXC_BUILD_PACKAGE_SHA256) {
+            throw 'Package digest differs from the Windows build output.'
+          }
+      - name: Attest the verified ZIP
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ runner.temp }}/mxc-attest/mxc-v1.1.0-windows-x64-unrouted.zip
