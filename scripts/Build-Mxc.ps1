@@ -50,6 +50,131 @@ function Get-TelemetryEnvironment {
     $json | ConvertFrom-Json
 }
 
+function ConvertTo-LocalToolchainPath([string] $Path) {
+    if ($Path -notmatch '^[a-zA-Z]:[\\/][^:;"<>|?*\x00-\x1f]*$') {
+        throw 'Toolchain path must be a fully qualified local path.'
+    }
+    [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Path))
+}
+
+function Get-RegisteredSdkRoot {
+    $roots = @(foreach ($view in 'Registry32', 'Registry64') {
+        $localMachine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+        try {
+            $key = $localMachine.OpenSubKey('SOFTWARE\Microsoft\Windows Kits\Installed Roots')
+            if ($null -eq $key) { continue }
+            try {
+                $value = $key.GetValue('KitsRoot10')
+                if ($null -ne $value) { ConvertTo-LocalToolchainPath $value }
+            } finally {
+                $key.Dispose()
+            }
+        } finally {
+            $localMachine.Dispose()
+        }
+    })
+    if ($roots.Count -eq 0 -or ($roots.Count -eq 2 -and $roots[0] -ne $roots[1])) {
+        throw 'Windows SDK registration is missing or ambiguous.'
+    }
+    $roots[0]
+}
+
+function Get-ToolSearchClass([string] $Name, [string] $Expected, [string] $VsRoot, [string] $SdkRoot) {
+    $first = Get-Command $Name -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($null -eq $first) { return 'NOT_FOUND' }
+    if ($first.Source -eq $Expected) { return 'PINNED' }
+    if ($first.Source.StartsWith($SdkRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'OTHER_SDK' }
+    if ($first.Source.StartsWith($VsRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'OTHER_MSVC' }
+    'OTHER'
+}
+
+function Get-PinnedToolVersion([string] $Name, [string] $Path) {
+    $image = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($image -isnot [IO.FileInfo]) { throw "Toolchain $Name missing at the pinned location." }
+    for ($item = $image; $null -ne $item; $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Toolchain $Name has a reparse point in its pinned location."
+        }
+    }
+    $valid = $false
+    try {
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+        try {
+            if ($reader.BaseStream.Length -ge 64 -and $reader.ReadUInt16() -eq 0x5a4d) {
+                $reader.BaseStream.Position = 0x3c
+                $offset = $reader.ReadInt32()
+                if ($offset -ge 64 -and $offset -le ($reader.BaseStream.Length - 26)) {
+                    $reader.BaseStream.Position = $offset
+                    $valid = $reader.ReadUInt32() -eq 0x4550 -and $reader.ReadUInt16() -eq 0x8664
+                    $reader.BaseStream.Position = $offset + 22
+                    $flags = $reader.ReadUInt16()
+                    $valid = $valid -and ($flags -band 0x2002) -eq 2 -and $reader.ReadUInt16() -eq 0x20b
+                }
+            }
+        } finally {
+            $reader.Dispose()
+        }
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    } catch {
+        throw "Toolchain $Name could not be read at the pinned location."
+    }
+    if (-not $valid) { throw "Toolchain $Name is not an AMD64 PE32+ executable." }
+    '{0}.{1}.{2}.{3}' -f $version.FileMajorPart, $version.FileMinorPart, $version.FileBuildPart, $version.FilePrivatePart
+}
+
+function Set-PinnedToolchain([string] $VsRoot, [string] $RegisteredSdkRoot, [string] $Sdk, [string] $Toolset, [string] $Target) {
+    $sdkRoot = ConvertTo-LocalToolchainPath $RegisteredSdkRoot
+    $vcRoot = Join-Path $VsRoot "VC\Tools\MSVC\$Toolset"
+    if ((ConvertTo-LocalToolchainPath $env:WindowsSdkDir) -ne $sdkRoot) {
+        throw 'Windows SDK root differs from the registered installation.'
+    }
+    if ((ConvertTo-LocalToolchainPath $env:VCToolsInstallDir) -ne $vcRoot) {
+        throw 'MSVC root differs from the selected Visual Studio installation and toolset.'
+    }
+    $vcBin = Join-Path $vcRoot 'bin\Hostx64\x64'
+    $sdkBin = Join-Path $sdkRoot "bin\$Sdk\x64"
+    $toolFiles = [ordered]@{
+        'cl.exe' = (Join-Path $vcBin 'cl.exe')
+        'link.exe' = (Join-Path $vcBin 'link.exe')
+        'rc.exe' = (Join-Path $sdkBin 'rc.exe')
+        'mt.exe' = (Join-Path $sdkBin 'mt.exe')
+    }
+    $toolVersions = [ordered]@{}
+    $priorSearch = @{}
+    $relativePaths = @{}
+    foreach ($tool in $toolFiles.Keys) {
+        $path = $toolFiles[$tool]
+        $root = if ($tool -in 'cl.exe', 'link.exe') { $VsRoot } else { $sdkRoot }
+        $label = if ($tool -in 'cl.exe', 'link.exe') { 'VS' } else { 'KITS' }
+        $relativePaths[$tool] = "<$label>\" + [IO.Path]::GetRelativePath($root, $path)
+        $priorSearch[$tool] = Get-ToolSearchClass $tool $path $VsRoot $sdkRoot
+        Write-Host "Toolchain $tool expected=$($relativePaths[$tool]) before=$($priorSearch[$tool])"
+        $toolVersions[$tool] = Get-PinnedToolVersion $tool $path
+    }
+
+    # Direct consumers receive checked absolute paths. Keep both pinned dirs first
+    # for native helpers that resolve a tool by name.
+    $originalPath = $env:PATH
+    $env:PATH = "$vcBin;$sdkBin;$originalPath"
+    try {
+        foreach ($tool in $toolFiles.Keys) {
+            $after = Get-ToolSearchClass $tool $toolFiles[$tool] $VsRoot $sdkRoot
+            Write-Host "Toolchain $tool before=$($priorSearch[$tool]) after=$after version=$($toolVersions[$tool])"
+            if ($after -ne 'PINNED') { throw "Toolchain $tool search after pinning selected $after." }
+        }
+    } catch {
+        $env:PATH = $originalPath
+        throw
+    }
+    $env:VCINSTALLDIR = (Join-Path $VsRoot 'VC') + '\'
+    $env:VSINSTALLDIR = $VsRoot + '\'
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $toolFiles['link.exe']
+    $env:RC_PATH = $toolFiles['rc.exe']
+    [Environment]::SetEnvironmentVariable("CC_$Target", $toolFiles['cl.exe'], 'Process')
+    [Environment]::SetEnvironmentVariable("CXX_$Target", $toolFiles['cl.exe'], 'Process')
+    $toolVersions
+}
+
 $commit = 'c66201839d63cae2239db5e92f1f1d6076cf5181'
 $tree = 'a9d1fec57cbd89ffdc4141460fd2c60b42f37de1'
 $lockSha = '7E07BE332414A180903765D544A58E4E2DDE41C93D8B8ADBFE5EC9BB3B0AE9FF'
@@ -90,25 +215,13 @@ $vsInstall = & $vswhere @vsArgs
 if ($LASTEXITCODE -ne 0 -or @($vsInstall).Count -ne 1 -or -not $vsInstall) {
     throw 'VS 2022 17.14 with MSVC x64 and Windows SDK 26100 is required.'
 }
+$vsInstall = ConvertTo-LocalToolchainPath $vsInstall
 Import-MsvcEnvironment (Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsall.bat') $sdk $msvc
 if ($env:VCToolsVersion.TrimEnd('\') -cne $msvc -or $env:WindowsSDKVersion.TrimEnd('\') -cne $sdk -or
     $env:VSCMD_ARG_HOST_ARCH -notin 'x64', 'amd64' -or $env:VSCMD_ARG_TGT_ARCH -notin 'x64', 'amd64') {
     throw 'The exact MSVC x64 or SDK pin was not selected.'
 }
-$vcBin = Join-Path $vsInstall "VC\Tools\MSVC\$msvc\bin\Hostx64\x64"
-$sdkBin = Join-Path $env:WindowsSdkDir "bin\$sdk\x64"
-$toolFiles = [ordered]@{
-    'cl.exe' = (Join-Path $vcBin 'cl.exe')
-    'link.exe' = (Join-Path $vcBin 'link.exe')
-    'rc.exe' = (Join-Path $sdkBin 'rc.exe')
-    'mt.exe' = (Join-Path $sdkBin 'mt.exe')
-}
-$toolVersions = [ordered]@{}
-foreach ($tool in $toolFiles.Keys) {
-    $actual = (Get-Command $tool -CommandType Application -TotalCount 1).Source
-    if ($actual -ne $toolFiles[$tool]) { throw "Unexpected command resolution for $tool." }
-    $toolVersions[$tool] = [Diagnostics.FileVersionInfo]::GetVersionInfo($actual).FileVersion
-}
+$toolVersions = Set-PinnedToolchain $vsInstall (Get-RegisteredSdkRoot) $sdk $msvc $target
 
 $rustup = (Get-Command rustup.exe -CommandType Application).Source
 $env:RUSTUP_HOME = Join-Path $build 'rustup'
@@ -123,8 +236,6 @@ $env:RUSTFLAGS = $null
 $env:CARGO_ENCODED_RUSTFLAGS = $null
 $env:CARGO_BUILD_RUSTFLAGS = $null
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $null
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $toolFiles['link.exe']
-$env:RC_PATH = $toolFiles['rc.exe']
 $env:TEMP = Join-Path $build 'tmp'
 $env:TMP = $env:TEMP
 [void] [IO.Directory]::CreateDirectory($env:TEMP)
