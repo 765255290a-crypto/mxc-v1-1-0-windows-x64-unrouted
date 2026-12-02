@@ -105,7 +105,7 @@ $toolFiles = [ordered]@{
 }
 $toolVersions = [ordered]@{}
 foreach ($tool in $toolFiles.Keys) {
-    $actual = (Get-Command $tool -CommandType Application).Source
+    $actual = (Get-Command $tool -CommandType Application -TotalCount 1).Source
     if ($actual -ne $toolFiles[$tool]) { throw "Unexpected command resolution for $tool." }
     $toolVersions[$tool] = [Diagnostics.FileVersionInfo]::GetVersionInfo($actual).FileVersion
 }
